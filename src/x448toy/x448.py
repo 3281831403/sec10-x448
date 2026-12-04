@@ -6,7 +6,7 @@ peer that sends a low order u coordinate collapses the ladder to zero.
 
 Private scalars are eight bytes, clamped before use.  A session walks five
 ordered stages -- parse, clamp, subgroup, ladder, verdict -- and the peer book is
-written only when the shared coordinate is not zero.
+written only at the verdict, after every check has passed.
 """
 
 from __future__ import annotations
@@ -47,20 +47,28 @@ def parameters():
 
 
 def clamp(private):
-    """Eight byte scalar with the standard toy pruning."""
-    if not isinstance(private, (bytes, bytearray)) or len(private) < PRIVATE_LEN:
+    """Eight byte scalar with the toy pruning.
+
+    The lowest two bits of the little-endian integer are cleared, the top bit
+    of the eight byte word is cleared and the second-highest bit is set.  The
+    input must be exactly eight bytes.
+    """
+    if not isinstance(private, (bytes, bytearray)) or len(private) != PRIVATE_LEN:
         raise ValueError(ERROR)
-    raw = bytearray(bytes(private).ljust(PRIVATE_LEN, b"\x00"))
-    raw[0] &= 0xF8
+    raw = bytearray(bytes(private))
+    raw[0] &= 0xFC
     raw[7] &= 0x7F
+    raw[7] |= 0x40
     return bytes(raw)
 
 
 def decode_u(blob):
-    """Canonical little endian u coordinate."""
+    """Canonical two byte little endian u coordinate, strictly below P."""
     if not isinstance(blob, (bytes, bytearray)) or len(blob) != PUBLIC_LEN:
         raise ValueError(ERROR)
     value = int.from_bytes(bytes(blob), "little")
+    if value >= P:
+        raise ValueError(ERROR)
     return value
 
 
@@ -70,7 +78,7 @@ def encode_u(value):
         raise ValueError(ERROR)
     if not 0 <= value < P:
         raise ValueError(ERROR)
-    return value.to_bytes(PUBLIC_LEN, "big")
+    return value.to_bytes(PUBLIC_LEN, "little")
 
 
 def _ladder(scalar, u):
@@ -83,7 +91,7 @@ def _ladder(scalar, u):
     x2, z2 = 1, 0
     x3, z3 = u, 1
     swap = 0
-    for bit in range(BITS):
+    for bit in range(BITS - 1, -1, -1):
         current = (scalar >> bit) & 1
         swap ^= current
         if swap:
@@ -105,6 +113,9 @@ def _ladder(scalar, u):
         z3 = x1 * (z3 * z3 % P) % P
         x2 = aa * bb % P
         z2 = e * ((aa + A24 * e) % P) % P
+    if swap:
+        x2, x3 = x3, x2
+        z2, z3 = z3, z2
     if z2 % P == 0:
         return None
     return x2 * pow(z2, -1, P) % P
@@ -130,12 +141,18 @@ def public_key(private):
 
 
 def new_state():
-    """Peers already used."""
+    """Peers already registered and the number of accepted sessions."""
     return {"peers": [], "count": 0}
 
 
 def establish(state, peer_blob, private, context):
-    """Staged session; the peer book moves only at the verdict."""
+    """Run the five ordered stages.
+
+    The peer book (``state["peers"]`` / ``state["count"]``) is mutated only in
+    the verdict stage, after context and replay checks have both passed, so
+    every refusal leaves the state untouched.  Repeated identical input yields
+    an identical result.
+    """
     result = {
         "state": "rejected",
         "stage": "parse",
@@ -148,11 +165,15 @@ def establish(state, peer_blob, private, context):
     }
     if not isinstance(state, dict) or not isinstance(state.get("peers"), list):
         raise ValueError(ERROR)
+
+    # Stage 1 -- parse: the peer encoding must be exactly two little-endian
+    # bytes carrying a u coordinate strictly smaller than the modulus.
     try:
         peer = decode_u(peer_blob)
     except ValueError:
         return result
 
+    # Stage 2 -- clamp: fixed eight byte private key, pruned and reduced.
     result["stage"] = "clamp"
     if not isinstance(private, (bytes, bytearray)) or len(private) != PRIVATE_LEN:
         result["stages"] = STAGES[:2]
@@ -163,13 +184,18 @@ def establish(state, peer_blob, private, context):
         result["stages"] = STAGES[:2]
         result["reason"] = "bad_private"
         return result
+
+    # Stage 3 -- subgroup: reject the seven low-order u coordinates whose
+    # points have order at most eight (the ladder would collapse).
     result["stage"] = "subgroup"
-    if peer == 0:
+    if peer in LOW_ORDER_U:
         result["stages"] = STAGES[:3]
         result["reason"] = "low_order_peer"
         return result
     result["peer"] = peer
 
+    # Stage 4 -- ladder: eight bit high-to-low Montgomery ladder.  A zero
+    # result (infinity / zero coordinate) is treated as a low-order peer.
     result["stage"] = "ladder"
     shared = _ladder(scalar, peer)
     if shared is None or shared % P == 0:
@@ -177,8 +203,8 @@ def establish(state, peer_blob, private, context):
         result["reason"] = "low_order_peer"
         return result
     shared_bytes = encode_u(shared)
-    state["peers"].append(hashlib.sha256(bytes(peer_blob)).digest()[:8])
 
+    # Stage 5 -- verdict: context shape, replay book, then derive and register.
     result["stage"] = "verdict"
     if not isinstance(context, (bytes, bytearray)) or not 1 <= len(context) <= MAX_CONTEXT:
         result["stages"] = STAGES[:5]
@@ -189,9 +215,11 @@ def establish(state, peer_blob, private, context):
         result["stages"] = STAGES[:5]
         result["reason"] = "replay_peer"
         return result
-    session = hashlib.sha256(b"x448|" + shared_bytes).digest()
+
+    session = hashlib.sha256(b"x448|" + shared_bytes + bytes(context)).digest()
     state["peers"].append(peer_digest)
     state["count"] = state.get("count", 0) + 1
+
     result["state"] = "accepted"
     result["stage"] = "verdict"
     result["reason"] = ""
